@@ -1,0 +1,378 @@
+import java.util.*;
+import java.util.concurrent.*;
+
+/**
+ * OnlineExamination.java
+ *
+ * Console-based Java program that demonstrates:
+ *  - Login
+ *  - Update Profile & Password
+ *  - Selecting answers for MCQs
+ *  - Timer with auto-submit
+ *  - Closing session & Logout
+ *
+ * Compile:  javac OnlineExamination.java
+ * Run:      java OnlineExamination
+ */
+public class OnlineExamination {
+
+    // -------------------- Domain Models --------------------
+    static class User {
+        private final String username;
+        private String password; // For demo only; don't store plaintext in real apps
+        private String fullName;
+        private String email;
+
+        public User(String username, String password, String fullName, String email) {
+            this.username = username;
+            this.password = password;
+            this.fullName = fullName;
+            this.email = email;
+        }
+
+        public String getUsername() { return username; }
+        public String getFullName() { return fullName; }
+        public String getEmail() { return email; }
+
+        public boolean checkPassword(String raw) {
+            return Objects.equals(this.password, raw);
+        }
+
+        public void changePassword(String oldPwd, String newPwd) {
+            if (!checkPassword(oldPwd)) {
+                throw new IllegalArgumentException("Old password is incorrect.");
+            }
+            if (newPwd == null || newPwd.length() < 4) {
+                throw new IllegalArgumentException("New password must be at least 4 characters.");
+            }
+            this.password = newPwd;
+        }
+
+        public void updateProfile(String newFullName, String newEmail) {
+            if (newFullName != null && !newFullName.isBlank()) this.fullName = newFullName.trim();
+            if (newEmail != null && !newEmail.isBlank()) this.email = newEmail.trim();
+        }
+
+        @Override public String toString() {
+            return String.format("%s (%s)", fullName, email);
+        }
+    }
+
+    static class Question {
+        final int id;
+        final String text;
+        final List<String> options; // index 0..n-1
+        final int correctIndex;     // 0-based
+
+        Question(int id, String text, List<String> options, int correctIndex) {
+            this.id = id;
+            this.text = text;
+            this.options = List.copyOf(options); // defensive copy
+            this.correctIndex = correctIndex;
+        }
+    }
+
+    static class ExamResult {
+        final int total;
+        final int answered;
+        final int correct;
+        final Map<Integer, Integer> selections; // qId -> optionIndex
+        final boolean autoSubmitted;
+
+        ExamResult(int total, int answered, int correct, Map<Integer,Integer> selections, boolean autoSubmitted) {
+            this.total = total;
+            this.answered = answered;
+            this.correct = correct;
+            this.selections = Collections.unmodifiableMap(new LinkedHashMap<>(selections));
+            this.autoSubmitted = autoSubmitted;
+        }
+    }
+
+    // Handles the timed exam flow for one user
+    static class ExamSession {
+        private final List<Question> questions;
+        private final int durationSeconds;
+        private final Map<Integer, Integer> selections = new ConcurrentHashMap<>();
+
+        private final ScheduledExecutorService scheduler = Executors.newSingleThreadScheduledExecutor();
+        private volatile int remaining;
+        private volatile boolean submitted = false;
+        private Runnable onAutoSubmit;
+
+        ExamSession(List<Question> questions, int durationSeconds) {
+            this.questions = List.copyOf(questions);
+            this.durationSeconds = durationSeconds;
+            this.remaining = durationSeconds;
+        }
+
+        public void setOnAutoSubmit(Runnable r) {
+            this.onAutoSubmit = r;
+        }
+
+        public void startTimer() {
+            scheduler.scheduleAtFixedRate(() -> {
+                if (submitted) return;
+                remaining--;
+                if (remaining <= 0) {
+                    autoSubmit();
+                }
+            }, 1, 1, TimeUnit.SECONDS);
+        }
+
+        public void stopTimer() {
+            scheduler.shutdownNow();
+        }
+
+        public int getRemaining() { return Math.max(0, remaining); }
+
+        public List<Question> getQuestions() { return questions; }
+
+        public void selectAnswer(int questionId, int optionIndex) {
+            selections.put(questionId, optionIndex);
+        }
+
+        public Integer getSelection(int questionId) { return selections.get(questionId); }
+
+        public boolean isSubmitted() { return submitted; }
+
+        public ExamResult submit(boolean auto) {
+            submitted = true;
+            stopTimer();
+            int correct = 0;
+            for (Question q : questions) {
+                Integer sel = selections.get(q.id);
+                if (sel != null && sel == q.correctIndex) correct++;
+            }
+            return new ExamResult(questions.size(), selections.size(), correct, selections, auto);
+        }
+
+        private void autoSubmit() {
+            if (submitted) return;
+            if (onAutoSubmit != null) onAutoSubmit.run();
+        }
+    }
+
+    // -------------------- Simple In-Memory Store --------------------
+    static class InMemoryStore {
+        private final Map<String, User> users = new HashMap<>();
+        private final List<Question> questions = new ArrayList<>();
+
+        public InMemoryStore() {
+            seed();
+        }
+
+        private void seed() {
+            // Seed one demo user
+            users.put("alice", new User("alice", "1234", "Alice Johnson", "alice@example.com"));
+
+            // Seed some demo MCQs
+            questions.add(new Question(1, "Which keyword is used to inherit a class in Java?",
+                    List.of("this", "extends", "implements", "instanceof"), 1));
+            questions.add(new Question(2, "Which collection does not allow duplicates?",
+                    List.of("ArrayList", "LinkedList", "HashSet", "Vector"), 2));
+            questions.add(new Question(3, "Which interface schedules tasks after a delay or periodically?",
+                    List.of("Callable", "Future", "ScheduledExecutorService", "CompletionService"), 2));
+            questions.add(new Question(4, "What does JVM stand for?",
+                    List.of("Java Variable Machine", "Java Virtual Machine", "Javadoc Version Manager", "Just-in-time VM"), 1));
+            questions.add(new Question(5, "Which class reads console input easily?",
+                    List.of("Scanner", "Files", "ConsoleWriter", "Formatter"), 0));
+        }
+
+        public User findUser(String username) { return users.get(username); }
+        public void saveUser(User u) { users.put(u.getUsername(), u); }
+        public List<Question> findAllQuestions() { return List.copyOf(questions); }
+    }
+
+    // -------------------- Application --------------------
+    private final Scanner in = new Scanner(System.in);
+    private final InMemoryStore db = new InMemoryStore();
+    private User current;
+
+    public static void main(String[] args) {
+        new OnlineExamination().run();
+    }
+
+    private void run() {
+        splash();
+        loginFlow();
+        if (current != null) mainMenu();
+        System.out.println("\nSession closed. Goodbye!\n");
+    }
+
+    private void splash() {
+        System.out.println("=============================");
+        System.out.println("      Online Examination      ");
+        System.out.println("=============================\n");
+    }
+
+    // -------------------- Login --------------------
+    private void loginFlow() {
+        for (int attempts = 0; attempts < 3; attempts++) {
+            System.out.print("Username: ");
+            String u = in.nextLine().trim();
+            System.out.print("Password: ");
+            String p = in.nextLine();
+
+            User found = db.findUser(u);
+            if (found != null && found.checkPassword(p)) {
+                current = found;
+                System.out.println("\nWelcome, " + current.getFullName() + "!\n");
+                return;
+            }
+            System.out.println("Invalid credentials. Try again.\n");
+        }
+        System.out.println("Too many failed attempts.");
+    }
+
+    // -------------------- Main Menu --------------------
+    private void mainMenu() {
+        while (true) {
+            System.out.println("Main Menu:");
+            System.out.println("1) Update Profile & Password");
+            System.out.println("2) Start MCQ Exam");
+            System.out.println("3) Logout");
+            System.out.print("Choose (1-3): ");
+            String choice = in.nextLine().trim();
+            System.out.println();
+
+            switch (choice) {
+                case "1" -> profileMenu();
+                case "2" -> startExam();
+                case "3" -> { logout(); return; }
+                default -> System.out.println("Invalid option.\n");
+            }
+        }
+    }
+
+    // -------------------- Update Profile & Password --------------------
+    private void profileMenu() {
+        while (true) {
+            System.out.println("Profile: " + current);
+            System.out.println("1) Update Full Name / Email");
+            System.out.println("2) Change Password");
+            System.out.println("3) Back");
+            System.out.print("Choose (1-3): ");
+            String c = in.nextLine().trim();
+            System.out.println();
+
+            if ("1".equals(c)) {
+                System.out.print("New full name (leave blank to keep): ");
+                String name = in.nextLine();
+                System.out.print("New email (leave blank to keep): ");
+                String email = in.nextLine();
+                current.updateProfile(name, email);
+                db.saveUser(current);
+                System.out.println("Profile updated.\n");
+            } else if ("2".equals(c)) {
+                try {
+                    System.out.print("Old password: ");
+                    String oldP = in.nextLine();
+                    System.out.print("New password: ");
+                    String newP = in.nextLine();
+                    current.changePassword(oldP, newP);
+                    db.saveUser(current);
+                    System.out.println("Password changed.\n");
+                } catch (IllegalArgumentException ex) {
+                    System.out.println("Error: " + ex.getMessage() + "\n");
+                }
+            } else if ("3".equals(c)) {
+                System.out.println();
+                return;
+            } else {
+                System.out.println("Invalid option.\n");
+            }
+        }
+    }
+
+    // -------------------- Exam Flow --------------------
+    private void startExam() {
+        List<Question> qs = db.findAllQuestions();
+        int durationSeconds = 60; // 1-minute demo timer
+        ExamSession session = new ExamSession(qs, durationSeconds);
+
+        session.setOnAutoSubmit(() -> {
+            System.out.println("\n\n*** Time is up! Auto-submitting your exam... ***\n");
+            ExamResult res = session.submit(true);
+            showResult(res);
+        });
+
+        session.startTimer();
+
+        int index = 0;
+        while (!session.isSubmitted()) {
+            Question q = qs.get(index);
+            renderQuestion(q, session);
+            System.out.print("[A]nswer  [N]ext  [P]rev  [J]ump  [S]ubmit  [T]ime  [Q]uit exam > ");
+            String cmd = in.nextLine().trim().toUpperCase(Locale.ROOT);
+
+            switch (cmd) {
+                case "A" -> doAnswer(q, session);
+                case "N" -> index = Math.min(index + 1, qs.size() - 1);
+                case "P" -> index = Math.max(index - 1, 0);
+                case "J" -> index = doJump(qs, index);
+                case "T" -> System.out.println("Remaining secs: " + session.getRemaining() + "\n");
+                case "S" -> {
+                    ExamResult res = session.submit(false);
+                    showResult(res);
+                }
+                case "Q" -> {
+                    System.out.println("\nExiting exam without submitting. Your answers will be discarded.\n");
+                    session.stopTimer();
+                    return; // back to menu
+                }
+                default -> System.out.println("Unknown command.\n");
+            }
+        }
+    }
+
+    private void renderQuestion(Question q, ExamSession session) {
+        System.out.println("------------------------------------------------------");
+        System.out.println("Q" + q.id + ". " + q.text);
+        for (int i = 0; i < q.options.size(); i++) {
+            String prefix = (session.getSelection(q.id) != null && session.getSelection(q.id) == i) ? "* " : "  ";
+            System.out.printf("%s%d) %s%n", prefix, (i + 1), q.options.get(i));
+        }
+        System.out.println("------------------------------------------------------");
+    }
+
+    private void doAnswer(Question q, ExamSession session) {
+        System.out.print("Choose option number (1-" + q.options.size() + "): ");
+        String s = in.nextLine().trim();
+        try {
+            int opt = Integer.parseInt(s);
+            if (opt < 1 || opt > q.options.size()) throw new NumberFormatException();
+            session.selectAnswer(q.id, opt - 1);
+            System.out.println("Saved.\n");
+        } catch (NumberFormatException ex) {
+            System.out.println("Invalid number.\n");
+        }
+    }
+
+    private int doJump(List<Question> qs, int currentIndex) {
+        System.out.print("Enter question number to jump (1-" + qs.size() + "): ");
+        String s = in.nextLine().trim();
+        try {
+            int n = Integer.parseInt(s);
+            if (n < 1 || n > qs.size()) throw new NumberFormatException();
+            return n - 1;
+        } catch (NumberFormatException ex) {
+            System.out.println("Invalid number. Staying on current question.\n");
+            return currentIndex;
+        }
+    }
+
+    private void showResult(ExamResult res) {
+        System.out.println("\n================= RESULT =================");
+        System.out.printf("Answered: %d/%d%n", res.answered, res.total);
+        System.out.printf("Correct : %d%n", res.correct);
+        System.out.printf("Score   : %.2f%%%n", (res.total == 0 ? 0 : (res.correct * 100.0 / res.total)));
+        System.out.println(res.autoSubmitted ? "(Auto-submitted due to timer)" : "(Submitted manually)");
+        System.out.println("=========================================\n");
+    }
+
+    // -------------------- Logout --------------------
+    private void logout() {
+        current = null;
+        System.out.println("Logged out successfully.\n");
+    }
+}
